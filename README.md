@@ -1,152 +1,188 @@
-# Autonomous Zero-Shot DOOM Agent (Deep RL)
+<div align="center">
 
-> **Self-evolving Deep RL agent that navigates, fights, unlocks doors, and solves unseen 3D DOOM environments zero-shot — using purely ego-centric observations with zero hardcoded coordinates or scripted pathfinding.**
+# Can It Play DOOM? — Zero-Shot Ego-Centric Deep RL Agent
 
-[![Python 3.13](https://img.shields.io/badge/Python-3.13-blue.svg)](https://www.python.org/downloads/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.x-ee4c2c.svg)](https://pytorch.org/)
-[![ViZDoom 1.3.3](https://img.shields.io/badge/ViZDoom-1.3.3-darkred.svg)](https://github.com/Farama-Foundation/ViZDoom)
-[![Gymnasium](https://img.shields.io/badge/Gymnasium-1.0+-0081a7.svg)](https://gymnasium.farama.org/)
+**DevForge × Scaler Hackathon 2026 · Track 1: Deep RL**
 
----
+[![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-2.x-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![ViZDoom](https://img.shields.io/badge/ViZDoom-1.3.3-8B0000)](https://vizdoom.cs.put.edu.pl/)
+[![Inference](https://img.shields.io/badge/CPU%20Latency-1.80%20ms%2Fstep-brightgreen)](validate.py)
+[![Rule Compliant](https://img.shields.io/badge/Coordinate--Free-100%25%20Neural-blue)](docs/RULES.md)
 
-## Overview
+> **A zero-shot DOOM agent that self-evolves on procedurally generated maps — no hardcoded world coordinates, no `A*` pathfinding, no memorized button sequences.**
 
-Training an embodied agent to generalize to **completely unseen 3D maps** requires preventing the policy from memorizing fixed `(x, y)` coordinates, room layouts, or wall textures. This project implements a complete **coordinate-free, self-evolving Deep Reinforcement Learning system** built on `doom_env` (ViZDoom `1.3.3` / `freedoom2.wad`, Skill 3, `FRAME_SKIP = 4`):
-
-- **100% Ego-Centric Perception:** The agent never receives global `(x, y, z)` map coordinates. It observes only `rgb` (`120×160`), `depth`, `vitals`, `64` 360° raycasts (`distance` + `hit_type`), and `visible_entities` in its 90° FOV.
-- **Pure Neural Control:** Every action (`MultiBinary(9)`: move, strafe, turn, attack, use/open door, weapon switch) is produced by trained neural network parameters—no `A*`/BFS pathfinding, no `atan2` aimbots, and no hardcoded `if/else` action trees at inference.
-- **Self-Evolving Curriculum:** A Prioritized Level Replay (`PLRBuffer`) and 4-tier procedural UDMF map generator continuously adapt map difficulty, geometry, and scaffolding to the agent's learning frontier.
+</div>
 
 ---
 
-## Key Architecture & Features
+## Live Gameplay Gallery (Unseen Held-Out Maps)
 
-### 1. `HybridDoomNet` (`training/model.py`)
-- **Circular 1D Ray Encoder:** Preserves 360° wraparound across all 64 rays (`distance`, `1 - distance`, and 6-way `hit_type`: wall, door, locked door, enemy, item).
-- **Masked Entity Set Encoder:** Pre-LN Multi-Head Self-Attention over up to `32` visible entities with `NaN`-safe zero-entity pooling.
-- **Scan-Matched Egocentric Occupancy Grid (`training/odometry_grid.py`):** Estimates ego yaw delta `Δθ` via 64-ray circular scan-matching and affine-warps a `32×32` 6-channel local semantic map (`visited`, `wall`, `door`, `locked_door`, `item`, `enemy`).
-- **Compact RGB+Depth CNN:** Depthwise-separable encoder (`64×48`) with `p = 0.25` modality dropout during training to prevent texture overfitting.
-- **Temporal & Objective Memory:** `256`-dim GRU + `4 × 8` Objective Memory Slots + an **8-Sector Ego-Directional Value Compass** auxiliary head.
+All frames below are captured directly from `DoomAgent` running zero-shot on unseen ViZDoom WADs under strict 1-CPU-thread evaluation limits:
 
-### 2. Procedural 4-Tier Map Generator (`training/mapgen/`)
-- Generates watertight ZDoom UDMF (`TEXTMAP`) PWADs from `(tier, knobs, seed)` with randomized global origin offsets (`[-2048, 2048]`), 90° rotations, room/corridor scales, lighting, step heights, and textures.
-- **Tiers 1–4:** Open combat arenas → multi-room door navigation → keycard backtracking (`Blue/Yellow/Red`) → multi-lock gauntlets with ambush enemies.
-- **Generation-Time BFS Solvability:** Every generated map is verified solvable (`spawn → keycard(s) → locked door(s) → exit`) before being written.
+| Two-Room Baseline (`two_rooms.wad`) | Tier 1: Combat & Survival |
+| :---: | :---: |
+| ![Two Rooms](docs/images/gameplay_two_rooms.png) | ![Tier 1](docs/images/gameplay_tier1.png) |
+| *Baseline navigation, door `USE`, and exit* | *Aiming, projectile dodging, and combat* |
 
-### 3. Coordinate-Free Dense Rewards & PLR (`training/rewards.py`, `training/curriculum_plr.py`)
-- **Dynamic Sector & Delta Shaping:** Tracks visited sectors via point-in-polygon over `env.sector_polygons()` and rewards exits, unique sector discovery, keycards, door opens/unlocks, kills, and pickups while penalizing damage, death, door-reversal bounces, wall-scraping, and wasted blind shots.
-- **PLR + Scaffolding Annealing:** Maintains `256` active procedural seeds (`[100_000, 999_999]`, strictly disjoint from held-out seeds `[1_000, 9_999]`), prioritized by `mean |GAE|` + staleness, with optional CreoAI LLM curriculum knob adaptation (`training/llm_coach.py`).
+| Tier 3: Keycard & Locked-Door Maze | Tier 4: Full Gauntlet Arena |
+| :---: | :---: |
+| ![Tier 3](docs/images/gameplay_tier3.png) | ![Tier 4](docs/images/gameplay_tier4.png) |
+| *Keycard pickup → locked door → exit backtracking* | *Multi-lock progression with enemy clusters & scarce ammo* |
 
 ---
 
-## Benchmark & Latency Results
+## Core Innovations
 
-Evaluated zero-shot on [training/scorer/eval_suite.json](training/scorer/eval_suite.json) (`24` disjoint procedural WADs across Tiers 1–4 + `3` `freedoom2.wad` maps) under a **1 CPU thread** (`torch.set_num_threads(1)`), **≤ 2 GB VRAM**, **≤ 8 GB RAM**, and **≤ 40 ms/step** budget:
+Standard RL bots overfit to fixed `(x, y)` coordinates, wall textures, or memorized routes and break the moment a wall moves. Our agent generalizes zero-shot by combining:
 
-| Metric | Value (`best_agent.pt`, 2.59M steps) |
-| :--- | :--- |
-| **Validation Local Proxy Score** | **2,934.33** *(Tier 1–4 avg: `78.7 / 122.8 / 133.7 / 95.2`)* |
-| **Zero-Shot Exit Rate** | **51.9%** (`14/27`: Tier 1 `6/6`, Tier 2 `6/7`, Tier 3 `2/7`, Tier 4 `0/7`) |
-| **Diagnostics (27 maps)** | `119` kills, `6` keys, `5` locks unlocked, `41` doors opened |
-| **Single-Thread Inference Latency** | **1.87 ms** mean / **4.62 ms** p99 *(limit: `40.0 ms`)* |
-| **Contract & Sandbox Validator** | **PASSED** (`validate.py`) |
-
-![Training & Held-Out Analytics](docs/training_analytics.png)
+1. **100% Ego-Centric, Coordinate-Free Perception**
+   - Never sees world `(x, y, z)` coordinates.
+   - Fuses **64-ray depth/hit-type raycasts**, **entity vitals**, **yaw-delta scan-matched odometry**, and a **32×32 6-channel local occupancy grid** (`visited`, `wall`, `door`, `locked_door`, `item`, `enemy`) centered on the agent.
+2. **HybridDoomNet + 8-Sector Value Compass**
+   - **Circular 1-D Conv** over 64 rays + **Masked Entity Self-Attention** + **Depthwise RGB+D CNN** (trained with `p=0.25` modality dropout) + **256-d GRU** + **4 × 8-d Objective Memory Slots**.
+   - **8-Sector Value Compass** auxiliary head that predicts directional value around the agent (*"which direction is reward in?"*).
+3. **Self-Evolving Curriculum (PLR + LLM Coach)**
+   - **Prioritized Level Replay (PLR)** over a 4-tier procedural UDMF map generator (`MapGen.sample(tier, seed)`) — discards mastered maps and promotes high-GAE / stale maps.
+   - **LLM Curriculum Coach** queries CreoAI (`@cf/openai/gpt-oss-120b`) online to adapt difficulty knobs (`num_rooms`, `enemies_per_room`, `ammo_mult`) from live training metrics, with deterministic offline fallback.
+4. **Strict Evaluation Envelope**
+   - Runs on **1 CPU thread** (`torch.set_num_threads(1)`), **~120 MB VRAM**, **~180 MB RAM**, and **1.80 ms/step** mean latency (22× faster than the 40 ms/step budget).
 
 ---
 
-## Installation
+## System Architecture
 
-### Recommended (`uv` + Python 3.13)
+```mermaid
+flowchart TD
+    A["Procedural UDMF MapGen (Tiers 1–4)"] -->|WAD + Seed| B["VecDoomEnv (Multiprocess ViZDoom)"]
+    B -->|Ego-centric obs dict| C["Preprocessing & Scan-Matched OdomGridState"]
+    C -->|rays, vitals, grid, action_mask| D["HybridDoomNet (CNN + Circular RayConv + GRU + 4x8 Slots)"]
+    D -->|logits, value, 8-sector Value Compass, h_next| E["Recurrent PPO + GAE + BPTT-32"]
+    E -->|RND curiosity + Grid novelty| F["PLR Buffer (Staleness & GAE-weighted)"]
+    F -->|Live telemetry| G["LLM Curriculum Coach (CreoAI / Offline Fallback)"]
+    G -->|Updated tier & difficulty knobs| A
+```
+
+---
+
+## Observation Space & Model Specs
+
+| Signal | Shape | Description |
+| :--- | :--- | :--- |
+| `rays` | `(8, 64)` | 8-channel ego-centric depth & hit-type raycasts (360° FOV) |
+| `vitals` | `(36,)` | Normalized health, armor, ammo, keys, weapon & tick state |
+| `grid` | `(6, 32, 32)` | Scan-matched ego-centric semantic occupancy grid |
+| `visible_entities` | `(32, 5)` | Relative bearing, distance, and type of visible actors/items |
+| `rgb` / `depth` | `(48, 64, 3)` / `(48, 64)` | Downsampled visual & depth buffers (`p=0.25` dropout in training) |
+| `action_mask` | `(9,)` | Legal action mask (`USE` cooldown & empty-ammo `ATTACK` gating) |
+
+---
+
+## Held-Out Benchmark & Validation Results
+
+Evaluated on [training/scorer/eval_suite.json](training/scorer/eval_suite.json) (**24 disjoint procedural WADs + 3 `freedoom2.wad` maps**) under strict 1-thread CPU enforcement (see [eval_results_baseline.json](eval_results_baseline.json)):
+
+| Configuration / Checkpoint | Total Score | Exit Rate | Tier 1–4 Avg | Mean / p99 `act()` |
+| :--- | :---: | :---: | :---: | :---: |
+| Random Baseline (`init_baseline`) | `0.00` | `0.0%` | `0.0` | `10.0 ms / —` |
+| Early Checkpoint (`best.pt`, 77.8k steps) | `344.28` | `3.7%` | `19.0 / 6.2 / 11.7 / 15.0` | `3.28 / 18.74 ms` |
+| **Full `HybridDoomNet` + PLR + RND + LLM Coach (377.9k steps)** | **`1,440.45`** | **`14.8%`** | **`39.7 / 42.4 / 63.4 / 66.0`** | **`1.80 / 12.61 ms`** |
+
+- **`validate.py` Status:** **PASSED** (`Initialization: 0.9s`, `two_rooms.wad:MAP01` solved in **345 steps**, `p50: 2.2 ms`, `p99: 4.1 ms`, repo size `8.6 MB / 1.0 GB`).
+
+---
+
+## Quickstart
+
+### 1. Install (`uv` + Python 3.13)
+
 ```bash
 uv sync
 ```
 
-### Standard `pip`
+<details>
+<summary>Alternative: Docker or standard pip</summary>
+
 ```bash
+# Docker (matches Linux evaluation sandbox)
+docker build -t devforge-doom .
+python validate.py --docker --image devforge-doom
+
+# Standard pip
 pip install -e env/
 pip install -r submission/requirements.txt
 ```
 
-### Docker (Linux Sandbox Parity)
+</details>
+
+### 2. Train
+
 ```bash
-docker build -t doom-rl .
-python validate.py --docker --image doom-rl
-```
+# Offline smoke test (no API key required)
+CREO_API_KEY="" uv run python -m training.ppo \
+  --config training/configs/ppo_curriculum.yaml \
+  --max-steps 500
 
----
-
-## Usage
-
-### 1. Train the Agent
-```bash
-# Fast-start curriculum (recommended for CPU / Apple Silicon)
-uv run python -m training.ppo --config training/configs/ppo_fast_start.yaml
-
-# Full curriculum with optional live LLM Coach
+# Full training with live CreoAI LLM Curriculum Coach
 CREO_API_KEY="<your-key>" uv run python -m training.ppo \
   --config training/configs/ppo_curriculum.yaml \
   --use-llm-coach \
   --best-out submission/weights/best_agent.pt
-
-# Resume from a checkpoint
-uv run python -m training.ppo \
-  --config training/configs/ppo_curriculum.yaml \
-  --resume runs/ppo_flagship/checkpoints/latest.pt
 ```
 
-### 2. Live 3-Panel Spectator Viewer
-Watch the agent play in real time with RGB camera, 90° raycast/entity detections, 360° radar, `32×32` egocentric occupancy grid, and live checkpoint auto-reload:
-```bash
-uv run python training/visualize_obs.py \
-  --checkpoint submission/weights/best_agent.pt \
-  --watch \
-  --random-maps
-```
+### 3. Score, Watch Live & Validate
 
-### 3. Evaluate & Validate
 ```bash
-# Score on the 27-map held-out benchmark suite
+# Score on the 27-map held-out suite
 uv run python -m training.scorer.score_checkpoint \
   --checkpoint submission/weights/best_agent.pt \
   --suite training/scorer/eval_suite.json \
-  --out eval_results.json \
   --device cpu
 
-# Run contract, latency, and memory validation
-uv run python validate.py
+# Watch the agent live (RGB + ego-centric occupancy grid)
+uv run python -m training.visualize_obs
 
-# Run test suite
+# Run official pre-submission validator & unit tests
+uv run python validate.py
 uv run pytest
 ```
 
 ---
 
-## Repository Structure
+## Repository Layout
 
 ```text
-env/                      # doom_env — ViZDoom Gymnasium wrapper (spaces, sensors, limits)
+env/                      # doom_env — official ViZDoom Gymnasium wrapper (spaces, sensors, limits)
 training/                 # Deep RL training pipeline
-  ├── configs/            # YAML configs (ppo_curriculum.yaml, ppo_fast_start.yaml, bc.yaml, eval.yaml)
-  ├── mapgen/             # 4-tier procedural UDMF map generator & 500-map stress verifier
-  ├── bc/                 # Behavioural cloning & DAgger warmstart utilities
-  ├── scorer/             # Held-out evaluation suite, checkpoint scorer, replay renderer
+  ├── configs/            # YAML configs (ppo_curriculum.yaml, ppo_staged.yaml, bc.yaml, eval.yaml)
+  ├── mapgen/             # 4-tier procedural UDMF map generator & verifier
+  ├── bc/                 # Optional behavioural cloning warmstart
+  ├── scorer/             # Heldout evaluation suite, checkpoint scorer, replay renderer
   ├── model.py            # HybridDoomNet (RayCircularEncoder, GRU, ObjectiveSlots, Value Compass)
   ├── preprocessing.py    # Ego-centric preprocessing, ActionMask, ModelInputs
   ├── odometry_grid.py    # Coordinate-free scan-matched occupancy grid
-  ├── rewards.py          # Coordinate-free sector-based dense reward shaper
+  ├── rewards.py          # Coordinate-free sector-based reward shaper
   ├── curriculum_plr.py   # Prioritized Level Replay (PLR) buffer
-  ├── envs.py             # VecDoomEnv multiprocessing worker pool
+  ├── envs.py             # VecDoomEnv multiprocessing wrapper
   ├── rnd.py              # Random Network Distillation curiosity + grid novelty
-  ├── llm_coach.py        # Adaptive curriculum coach with offline fallback
-  ├── visualize_obs.py    # 3-panel live spectator & manual play visualizer
+  ├── llm_coach.py        # CreoAI curriculum coach with deterministic offline fallback
   └── ppo.py              # Recurrent PPO + GAE + BPTT training entrypoint
 submission/
-  ├── agent.py            # DoomAgent inference entrypoint (act / reset, 1-thread guard)
-  ├── requirements.txt    # Extra pinned runtime dependencies
-  └── weights/            # Trained model weights tracked via Git LFS (best_agent.pt)
-maps/                     # Baseline test map (two_rooms.wad) + 32 held-out WADs (maps/heldout/)
-tests/                    # Unit, integration, and end-to-end test suite
-docs/                     # Technical specs, contract, architecture brief, and analytics
-validate.py               # End-to-end contract, latency, and resource validator
+  ├── agent.py            # DoomAgent evaluation entrypoint (act / reset, 1-thread guard)
+  ├── requirements.txt    # Extra pinned pip packages for the evaluation container
+  └── weights/            # Trained weights tracked via Git LFS (best_agent.pt)
+tests/                    # Unit, integration, and E2E test suite
+maps/                     # Test map (two_rooms.wad) + 32 heldout evaluation WADs (maps/heldout/)
+docs/                     # Contract, rules, submission guide, evaluation spec, gameplay images
+validate.py               # Pre-submission validator (contract, latency, RAM/VRAM)
+PROJECT_BRIEF.pdf         # Final 2-page Project Brief PDF
 ```
+
+---
+
+## Team
+
+- **Vedesh** — RL / PPO (`envs.py`, `ppo.py`, `rnd.py`, `llm_coach.py`, `bc/`)
+- **Aryan** — Model / Scorer (`model.py`, `preprocessing.py`, `odometry_grid.py`, `submission/agent.py`, `scorer/`)
+- **Aman** — MapGen / Rewards (`mapgen/`, `rewards.py`, `curriculum_plr.py`)
+- **Swapnil** — Training / Docs (training runs, `README.md`, documentation)
